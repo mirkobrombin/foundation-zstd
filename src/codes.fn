@@ -1,0 +1,166 @@
+package zstd
+
+import octets
+import vec
+
+// Huffman codes: how long the code of each byte is, told by its weight. A
+// weight of 0 means that the byte is not there, and each one more makes the
+// code one bit shorter.
+struct weights {
+    all vec.Words
+    // Holds the bits of the longest code.
+    log u64
+
+    fn copy(self) weights {
+        weights { all = self.all.Copy() log = self.log }
+    }
+
+    fn bits(self, symbol usize) u64 {
+        if symbol >= self.all.Len() || self.all.At(symbol) == 0 return 0
+        self.log + 1 - self.all.At(symbol)
+    }
+}
+
+struct weightsRead {
+    weights weights
+    end usize
+}
+
+// Reads the weights before some literals.
+fn readWeights(
+    data octets.Octets,
+    from usize,
+    end usize
+) Option<weightsRead> {
+    if from >= end return .None
+    const head = data.At(from)
+    if head >= 128 {
+        const count = usize.From(head - 127)
+        const stop = from + 1 + (count + 1) / 2
+        if stop > end return .None
+        var all = vec.NewWords()
+        var at usize = 0
+        while at < count {
+            const byte = data.At(from + 1 + at / 2)
+            all.Push(byte >> 4 if at % 2 == 0 else byte & 15)
+            at += 1
+        }
+        return finished($all, stop)
+    }
+    const stop = from + 1 + usize.From(head)
+    if stop > end return .None
+    const all = packedWeights(data, from + 1, stop) else {
+        return .None
+    }
+    finished($all, stop)
+}
+
+fn packedWeights(
+    data octets.Octets,
+    from usize,
+    end usize
+) Option<vec.Words> {
+    const read = readShares(data, from, end, 255, 6) else {
+        return .None
+    }
+    const table = newDecoder(read.shares)
+    const start = newBackward(data, read.end, end) else {
+        return .None
+    }
+    var bits = start
+    var out = vec.NewWords()
+    // Two states take turns until the bits run out. Then the other one has the
+    // last symbol.
+    var one = usize.From(bits.take(data, table.log))
+    var two = usize.From(bits.take(data, table.log))
+    while out.Len() < 255 {
+        const entry = table.states.At(one)
+        out.Push(entry & 255)
+        const next = follow(entry, &bits, data)
+        one = two
+        two = next
+        if bits.isOver {
+            out.Push(table.states.At(one) & 255)
+            return .Some(out)
+        }
+    }
+    .None
+}
+
+// Adds the last weight, which is not written, for all codes together must fill
+// the table.
+fn finished($all vec.Words, end usize) Option<weightsRead> {
+    var sum u64 = 0
+    var at usize = 0
+    while at < all.Len() {
+        const weight = all.At(at)
+        if weight > 11 return .None
+        if weight > 0 {
+            sum += power(weight - 1)
+        }
+        at += 1
+    }
+    if sum == 0 || all.Len() > 255 return .None
+    const log = highBit(sum) + 1
+    const left = (power(log)) - sum
+    if log > 11 || (left & (left - 1)) != 0 return .None
+    var whole = all
+    whole.Push(highBit(left) + 1)
+    .Some(weightsRead { weights = weights { all = whole log = log } end = end })
+}
+
+// Holds for each beginning of `log` bits the byte and, at 8, the bits of its
+// code.
+fn codeTable(weights weights) vec.Words {
+    var out = vec.NewWords()
+    out.Resize(usize.From(power(weights.log)), 0)
+    var at usize = 0
+    var weight u64 = 1
+    while weight <= weights.log {
+        var symbol usize = 0
+        while symbol < weights.all.Len() {
+            if weights.all.At(symbol) == weight {
+                const bits = weights.log + 1 - weight
+                const entry = u64.From(symbol) | (bits << 8)
+                const end = at + usize.From(power(weight - 1))
+                fillWith(entry, at, end, &out)
+                at = end
+            }
+            symbol += 1
+        }
+        weight += 1
+    }
+    out
+}
+
+fn fillWith(value u64, from usize, end usize, &out vec.Words) void {
+    var at = from
+    while at < end {
+        out.Set(at, value)
+        at += 1
+    }
+}
+
+// Reads some bytes from one stream of codes, which must end with them.
+fn readCodes(
+    data octets.Octets,
+    from usize,
+    end usize,
+    count usize,
+    table vec.Words,
+    log u64,
+    &out octets.Octets
+) bool {
+    const start = newBackward(data, from, end) else {
+        return false
+    }
+    var bits = start
+    var left = count
+    while left > 0 {
+        const entry = table.At(usize.From(bits.peek(data, log)))
+        bits.skip(entry >> 8)
+        out.Push(entry & 255)
+        left -= 1
+    }
+    bits.left == 0 && !bits.isOver
+}

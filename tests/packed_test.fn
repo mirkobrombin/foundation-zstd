@@ -1,0 +1,82 @@
+package zstd
+
+import octets
+import std.bytes
+import std.format
+import std.fs
+import vec
+
+fn fileOf(name String) octets.Octets {
+    const held = fs.ReadBytesSync("testdata/" + name, 16777216) else {
+        panic("cannot read a file")
+    }
+    octets.FromBytes(held)
+}
+
+fn dictionaryOf(name String) Dictionary {
+    const out = ReadDictionary(fileOf(name)) else reason {
+        panic(reason)
+    }
+    out
+}
+
+fn sha(data octets.Octets) octets.Octets {
+    const sum = bytes.SumSha256(data.Bytes()) else {
+        panic("no sum")
+    }
+    var out = octets.New()
+    for byte in sum {
+        out.Push(u64.From(byte))
+    }
+    out
+}
+
+struct entry {
+    packed octets.Octets
+    needs bool
+    sum octets.Octets
+}
+
+fn entries() vec.Vec<entry> {
+    var from = octets.Read($fileOf("packed.bin"))
+    var out = vec.New<entry>()
+    while from.Left() > 0 {
+        const size = from.Little(4) else {
+            panic("no size")
+        }
+        const needs = from.Byte() else {
+            panic("no flag")
+        }
+        const sum = from.Take(32) else {
+            panic("no sum")
+        }
+        const packed = from.Take(usize.From(size)) else {
+            panic("no data")
+        }
+        out.Push(entry { packed = packed needs = needs == 1 sum = sum })
+    }
+    out
+}
+
+test "data packed by the zstd program is unpacked" {
+    const dictionary = dictionaryOf("dictionary.bin")
+    var wrong = ""
+    const all = entries()
+    all.Each(fn(at usize, one entry) void capture(dictionary, &wrong) {
+        const found = DecompressWith(one.packed, dictionary, 1000000)
+        match found {
+            Ok(data): {
+                if !sha(data).Equal(one.sum) {
+                    wrong += format.U64(u64.From(at)) + ": other data\n"
+                }
+            }
+            Err(reason): {
+                wrong += format.U64(u64.From(at)) + ": " + reason + "\n"
+            }
+        }
+    })
+    if wrong != "" {
+        panic(wrong)
+    }
+    expect(all.Len() == 102)
+}

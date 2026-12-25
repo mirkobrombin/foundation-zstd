@@ -1,0 +1,265 @@
+package zstd
+
+import octets
+import vec
+
+// How much work goes into making data small.
+enum Level {
+    // Little: for data that is soon read again.
+    Fast
+    // Enough for most uses.
+    Good
+    // Much: for data that is packed once and read often.
+    Best
+}
+
+// Finds bytes that were there before.
+struct finder {
+    level Level
+    // Holds for each hash where it was last, plus one, and for each place
+    // where its hash was before.
+    places vec.Words
+    chain vec.Words
+    shift u64
+    // Holds how far back a repeat may reach, and how many places are tried.
+    reach usize
+    tries i32
+}
+
+fn reachOf(level Level) usize {
+    match level {
+        Fast: 1048576
+        Good: 1048576
+        Best: 4194304
+    }
+}
+
+fn newFinder(level Level, size usize) finder {
+    var bits u64 = 8
+    var most u64 = 16
+    if level == .Best {
+        most = 18
+    }
+    while bits < most && usize.From(power(bits)) < size {
+        bits += 1
+    }
+    var places = vec.NewWords()
+    places.Resize(usize.From(power(bits)), 0)
+    var chain = vec.NewWords()
+    var tries i32 = 1
+    if level != .Fast {
+        var length usize = 256
+        while length < size && length < reachOf(level) {
+            length *= 2
+        }
+        chain.Resize(length, 0)
+        tries = 16
+    }
+    if level == .Best {
+        tries = 128
+    }
+    finder {
+        level = level
+        places = places
+        chain = chain
+        shift = 64 - bits
+        reach = reachOf(level)
+        tries = tries
+    }
+}
+
+// Bytes that stand again a distance later.
+struct repeat {
+    from usize
+    size usize
+    distance usize
+}
+
+methods repeat {
+    // Tells how much the repeat saves. Far ones take more bits.
+    fn worth(self) u64 {
+        if self.size == 0 return 0
+        const cost = highBit(u64.From(self.distance) + 1)
+        const gain = u64.From(self.size) * 4 + 64
+        if cost > gain return 0
+        gain - cost
+    }
+}
+
+methods finder {
+    fn hash(self, data octets.Octets, at usize) usize {
+        const word = data.Little(at, 4)
+        // The product must not leave 64 bits.
+        const mixed = (word * 2654435761) & 0xFFFFFFFF
+        usize.From((mixed << 32) >> self.shift)
+    }
+
+    // Remembers a place and returns where its hash was before, plus one.
+    fn note(&self, data octets.Octets, at usize) usize {
+        const hash = self.hash(data, at)
+        const before = self.places.At(hash)
+        self.places.Set(hash, u64.From(at) + 1)
+        if self.chain.Len() > 0 {
+            self.chain.Set(at & (self.chain.Len() - 1), before)
+        }
+        usize.From(before)
+    }
+
+    // Finds the longest repeat at a place that ends before `end`.
+    fn find(&self, data octets.Octets, at usize, end usize) repeat {
+        var out = repeat { from = at size = 0 distance = 0 }
+        var next = self.note(data, at)
+        var left = self.tries
+        while next > 0 && left > 0 {
+            const from = next - 1
+            if at - from > self.reach {
+                break
+            }
+            const best = out.size
+            const isPossible = best == 0 || (at + best < end &&
+                data.At(from + best) == data.At(at + best))
+            if isPossible {
+                const size = data.Alike(from, at, end - at)
+                if size > best && size >= 4 {
+                    out = repeat { from = at size = size distance = at - from }
+                }
+            }
+            left -= 1
+            if self.chain.Len() == 0 || at - from >= self.chain.Len() {
+                break
+            }
+            const before = usize.From(
+                self.chain.At(from & (self.chain.Len() - 1))
+            )
+            // The place may have been used again since.
+            if before >= next {
+                break
+            }
+            next = before
+        }
+        out
+    }
+}
+
+// A block as loose bytes and repeats.
+struct sequences {
+    loose octets.Octets
+    // Holds for each repeat how many loose bytes stand before it, how long it
+    // is, and the number of its distance.
+    counts vec.Words
+    sizes vec.Words
+    values vec.Words
+}
+
+// Goes over a block and finds its repeats. The memory follows the distances.
+fn findAll(
+    data octets.Octets,
+    from usize,
+    end usize,
+    &find finder,
+    &memory memory
+) sequences {
+    var out = sequences {
+        loose = octets.New()
+        counts = vec.NewWords()
+        sizes = vec.NewWords()
+        values = vec.NewWords()
+    }
+    var anchor = from
+    var at = from
+    var misses usize = 0
+    while at + 8 <= end {
+        var best = bestAt(data, at, end, anchor, &find, memory)
+        if best.size == 0 {
+            misses += 1
+            at += 1
+            at += misses / 64
+            continue
+        }
+        misses = 0
+        // A longer one may start a little later.
+        var next = at + 1
+        while find.level != .Fast && next + 8 <= end && next < at + 3 {
+            const other = bestAt(data, next, end, anchor, &find, memory)
+            if other.worth() > best.worth() + 4 {
+                best = other
+                at = next
+            }
+            next += 1
+        }
+        var start = best.from
+        var size = best.size
+        while start > anchor && start > best.distance &&
+            data.At(start - 1) == data.At(start - 1 - best.distance) {
+            start -= 1
+            size += 1
+        }
+        out.loose.AddPart(data, anchor, start)
+        const hasLoose = start > anchor
+        const value = memory.number(u64.From(best.distance), hasLoose)
+        discard memory.distance(value, hasLoose)
+        out.counts.Push(u64.From(start - anchor))
+        out.sizes.Push(u64.From(size))
+        out.values.Push(value)
+        anchor = start + size
+        noteAll(data, next, anchor, end, &find)
+        at = anchor
+    }
+    out.loose.AddPart(data, anchor, end)
+    out
+}
+
+// Remembers the places that a repeat went over.
+fn noteAll(
+    data octets.Octets,
+    from usize,
+    to usize,
+    end usize,
+    &find finder
+) void {
+    var at = from
+    var step usize = 1
+    if find.level == .Fast {
+        step = 3
+    }
+    while at < to && at + 8 <= end {
+        discard find.note(data, at)
+        at += step
+    }
+}
+
+// Finds the best repeat at a place: the last distance once more, or any other.
+fn bestAt(
+    data octets.Octets,
+    at usize,
+    end usize,
+    anchor usize,
+    &find finder,
+    memory memory
+) repeat {
+    const found = find.find(data, at, end)
+    const last = usize.From(memory.first)
+    if at == anchor || last > at return found
+    const size = data.Alike(at - last, at, end - at)
+    if size < 4 return found
+    const again = repeat { from = at size = size distance = last }
+    // The last distance takes almost no bits.
+    if size + 3 >= found.size return again
+    found
+}
+
+methods memory {
+    // Returns the number that stands for a distance.
+    fn number(self, distance u64, hasLoose bool) u64 {
+        if hasLoose {
+            if distance == self.first return 1
+            if distance == self.second return 2
+            if distance == self.third return 3
+        } else {
+            if distance == self.second return 1
+            if distance == self.third return 2
+            if distance + 1 == self.first return 3
+        }
+        distance + 3
+    }
+}

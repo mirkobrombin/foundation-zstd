@@ -1,0 +1,115 @@
+package zstd
+
+import bitops
+import octets
+
+// Reads bits from the end of some bytes to their start, as entropy coders
+// write them.
+struct backward {
+    from usize
+    end usize
+    // Counts the bits that are left.
+    left u64
+    // Tells that more was asked for than there was.
+    isOver bool
+}
+
+// Starts below the mark, which is the highest bit of the last byte.
+fn newBackward(
+    data octets.Octets,
+    from usize,
+    end usize
+) Option<backward> {
+    if from >= end || end > data.Len() return .None
+    const last = data.At(end - 1)
+    if last == 0 return .None
+    .Some(backward {
+        from = from
+        end = end
+        left = u64.From(end - from - 1) * 8 + highBit(last)
+        isOver = false
+    })
+}
+
+// Returns two to a power.
+fn power(of u64) u64 {
+    const one u64 = 1
+    one << of
+}
+
+// Returns the place of the highest bit of a number above zero.
+fn highBit(value u64) u64 {
+    63 - bitops.LeadingZeros(value)
+}
+
+methods backward {
+    // Returns the next bits, at most 56, without taking them. Bits before the
+    // start are zeros.
+    fn peek(self, data octets.Octets, count u64) u64 {
+        if count == 0 return 0
+        if self.left < count {
+            const missing = count - self.left
+            return self.bits(data, 0, self.left) << missing
+        }
+        self.bits(data, self.left - count, count)
+    }
+
+    fn bits(self, data octets.Octets, start u64, count u64) u64 {
+        if count == 0 return 0
+        const byte = self.from + usize.From(start >> 3)
+        var size = self.end - byte
+        if size > 8 {
+            size = 8
+        }
+        const word = data.Little(byte, size) >> (start & 7)
+        word & ((power(count)) - 1)
+    }
+
+    fn skip(&self, count u64) void {
+        if count > self.left {
+            self.left = 0
+            self.isOver = true
+        } else {
+            self.left -= count
+        }
+    }
+
+    fn take(&self, data octets.Octets, count u64) u64 {
+        const out = self.peek(data, count)
+        self.skip(count)
+        out
+    }
+}
+
+// Writes bits, the lowest first.
+struct bitWriter {
+    out octets.Octets
+    held u64
+    count u64
+
+    // Adds at most 32 bits.
+    fn put(&self, value u64, count u64) void {
+        const mask = (power(count)) - 1
+        const low = value & mask
+        self.held = self.held | (low << self.count)
+        self.count += count
+        while self.count >= 8 {
+            self.out.Push(self.held & 255)
+            self.held = self.held >> 8
+            self.count -= 8
+        }
+    }
+
+    // Fills the last byte with zeros.
+    fn close(&self) void {
+        if self.count > 0 {
+            self.out.Push(self.held)
+            self.held = 0
+            self.count = 0
+        }
+    }
+}
+
+fn newBitWriter() bitWriter {
+    bitWriter { out = octets.New() held = 0 count = 0 }
+}

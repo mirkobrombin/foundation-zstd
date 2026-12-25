@@ -1,0 +1,234 @@
+package zstd
+
+import octets
+import vec
+
+// How often each symbol stands in a table of a finite state entropy coder.
+struct shares {
+    // Holds the count of states of each symbol plus one, so that 0 stands for
+    // a symbol that is rarer than one state.
+    all vec.Words
+    // Holds the size of the table as a power of two.
+    log u64
+
+    fn copy(self) shares {
+        shares { all = self.all.Copy() log = self.log }
+    }
+
+    // Returns how many states a symbol has.
+    fn count(self, symbol usize) u64 {
+        if symbol >= self.all.Len() return 0
+        const held = self.all.At(symbol)
+        if held == 0 return 1
+        held - 1
+    }
+}
+
+// Shares that were read, and where they end.
+struct sharesRead {
+    shares shares
+    end usize
+}
+
+// Reads shares from bytes. They must not use more symbols or a larger table
+// than allowed.
+fn readShares(
+    data octets.Octets,
+    from usize,
+    end usize,
+    most usize,
+    maxLog u64
+) Option<sharesRead> {
+    if from >= end return .None
+    const log = (data.At(from) & 15) + 5
+    if log > maxLog return .None
+    var all = vec.NewWords()
+    var at = u64.From(from) * 8 + 4
+    var left = power(log)
+    while left > 0 {
+        if all.Len() > most return .None
+        const share = shareAt(data, at, left, end)
+        const value = share.value
+        at += share.bits
+        all.Push(value)
+        const used = statesOf(value)
+        if used > left return .None
+        left -= used
+        if value == 1 {
+            const next = zerosAt(data, at, end, most, &all)
+            at = next
+        }
+    }
+    const stop = usize.From((at + 7) >> 3)
+    if stop > end || all.Len() > most + 1 return .None
+    .Some(sharesRead { shares = shares { all = all log = log } end = stop })
+}
+
+// Reads how many zeros follow, which are counted in pairs of bits.
+fn zerosAt(
+    data octets.Octets,
+    from u64,
+    end usize,
+    most usize,
+    &all vec.Words
+) u64 {
+    var at = from
+    var more = true
+    while more && all.Len() <= most {
+        const zeros = forward(data, at, 2, end)
+        at += 2
+        all.Resize(all.Len() + usize.From(zeros), 1)
+        more = zeros == 3
+    }
+    at
+}
+
+struct share {
+    value u64
+    bits u64
+}
+
+// Reads one share. The fewer states are left, the fewer bits it takes.
+fn shareAt(data octets.Octets, at u64, left u64, end usize) share {
+    const bits = highBit(left + 1) + 1
+    const low = power(bits - 1) - 1
+    const small = low * 2 + 1 - (left + 1)
+    const value = forward(data, at, bits, end)
+    if (value & low) < small {
+        return share { value = value & low bits = bits - 1 }
+    }
+    if value > low return share { value = value - small bits = bits }
+    share { value = value bits = bits }
+}
+
+// Counts the states of a share as it is held.
+fn statesOf(value u64) u64 {
+    if value == 0 return 1
+    value - 1
+}
+
+// Returns bits from a place on, the lowest first. Behind the end are zeros.
+fn forward(data octets.Octets, at u64, count u64, end usize) u64 {
+    const byte = usize.From(at >> 3)
+    if byte >= end return 0
+    var size = end - byte
+    if size > 4 {
+        size = 4
+    }
+    const word = data.Little(byte, size) >> (at & 7)
+    word & ((power(count)) - 1)
+}
+
+// Lays the symbols out over the states of a table.
+fn spread(shares shares) vec.Words {
+    const size = power(shares.log)
+    const mask = size - 1
+    var out = vec.NewWords()
+    out.Resize(usize.From(size), 0)
+    var high = size
+    var symbol usize = 0
+    while symbol < shares.all.Len() {
+        if shares.all.At(symbol) == 0 {
+            high -= 1
+            out.Set(usize.From(high), u64.From(symbol))
+        }
+        symbol += 1
+    }
+    const step = (size >> 1) + (size >> 3) + 3
+    var place u64 = 0
+    symbol = 0
+    while symbol < shares.all.Len() {
+        var left = shares.all.At(symbol)
+        while left > 1 {
+            out.Set(usize.From(place), u64.From(symbol))
+            place = (place + step) & mask
+            while place >= high {
+                place = (place + step) & mask
+            }
+            left -= 1
+        }
+        symbol += 1
+    }
+    out
+}
+
+// A table that turns states into symbols. Each entry holds the symbol, the
+// count of bits to the next state at 8, and the lowest next state at 16.
+struct decoder {
+    states vec.Words
+    log u64
+}
+
+fn newDecoder(shares shares) decoder {
+    const size = power(shares.log)
+    var states = spread(shares)
+    var next = vec.NewWords()
+    var symbol usize = 0
+    while symbol < shares.all.Len() {
+        next.Push(shares.count(symbol))
+        symbol += 1
+    }
+    var at usize = 0
+    while at < states.Len() {
+        const symbol = states.At(at)
+        const count = next.At(usize.From(symbol))
+        next.Set(usize.From(symbol), count + 1)
+        const bits = shares.log - highBit(count)
+        const base = (count << bits) - size
+        states.Set(at, symbol | (bits << 8) | (base << 16))
+        at += 1
+    }
+    decoder { states = states log = shares.log }
+}
+
+// Makes a table that always gives one symbol and takes no bits.
+fn onlyOne(symbol u64) decoder {
+    var states = vec.NewWords()
+    states.Push(symbol)
+    decoder { states = states log = 0 }
+}
+
+fn copyDecoder(from decoder) decoder {
+    decoder { states = from.states.Copy() log = from.log }
+}
+
+// Returns the state after one, whose entry is given.
+fn follow(entry u64, &from backward, data octets.Octets) usize {
+    usize.From((entry >> 16) + from.take(data, (entry >> 8) & 255))
+}
+
+fn sharesOf(log u64, counts [i32]) shares {
+    var all = vec.NewWords()
+    for count in counts {
+        const next = u64.From(count + 1) else {
+            panic("a share is below -1")
+        }
+        all.Push(next)
+    }
+    shares { all = all log = log }
+}
+
+fn plainLiterals() shares {
+    const all = [
+        4, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2,
+        2, 3, 2, 1, 1, 1, 1, 1, -1, -1, -1, -1
+    ]
+    sharesOf(6, all)
+}
+
+fn plainMatches() shares {
+    const all = [
+        1, 4, 3, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1,
+        -1, -1, -1, -1, -1, -1
+    ]
+    sharesOf(6, all)
+}
+
+fn plainOffsets() shares {
+    const all = [
+        1, 1, 1, 1, 1, 1, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+        -1, -1, -1, -1, -1
+    ]
+    sharesOf(5, all)
+}

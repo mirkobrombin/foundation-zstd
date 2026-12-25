@@ -1,0 +1,253 @@
+package zstd
+
+import octets
+import vec
+
+// Finds the best codes of at most 11 bits for bytes that were seen some
+// times. There must be two different bytes.
+fn weightsFor(counts vec.Words) weights {
+    // Holds the bytes from the rarest on, as the count and the byte.
+    var order = vec.New<u64>()
+    var at usize = 0
+    while at < counts.Len() {
+        if counts.At(at) > 0 {
+            order.Push(counts.At(at) * 256 + u64.From(at))
+        }
+        at += 1
+    }
+    order.Sort(fn(left u64, right u64) i32 {
+        if left < right return -1
+        1
+    })
+    const bits = lengthsFor(order)
+    var log u64 = 0
+    at = 0
+    while at < bits.Len() {
+        if bits.At(at) > log {
+            log = bits.At(at)
+        }
+        at += 1
+    }
+    var all = vec.NewWords()
+    all.Resize(counts.Len(), 0)
+    at = 0
+    while at < bits.Len() {
+        const symbol = wordAt(order, at) % 256
+        all.Set(usize.From(symbol), log + 1 - bits.At(at))
+        at += 1
+    }
+    while all.Len() > 0 && all.At(all.Len() - 1) == 0 {
+        discard all.Pop()
+    }
+    weights { all = all log = log }
+}
+
+fn wordAt(all vec.Vec<u64>, at usize) u64 {
+    const out = all.At(at, sameWord) else {
+        return 0
+    }
+    out
+}
+
+fn sameWord(value u64) u64 {
+    value
+}
+
+// Finds the length of each code by merging packages. Each round puts pairs of
+// the last one among the bytes, and marks which entries are bytes.
+fn lengthsFor(order vec.Vec<u64>) vec.Words {
+    const count = order.Len()
+    var rounds = vec.New<vec.Words>()
+    var last = vec.NewWords()
+    var round = 0
+    while round < 11 {
+        var next = vec.NewWords()
+        // Holds how many of the entries up to each one are bytes.
+        var bytes = vec.NewWords()
+        var leaf usize = 0
+        var pair usize = 0
+        while leaf < count || pair + 1 < last.Len() {
+            const isPair = pair + 1 < last.Len()
+            var joint u64 = 0
+            if isPair {
+                joint = last.At(pair) + last.At(pair + 1)
+            }
+            const single = wordAt(order, leaf) / 256
+            if leaf < count && (!isPair || single <= joint) {
+                next.Push(single)
+                leaf += 1
+            } else {
+                next.Push(joint)
+                pair += 2
+            }
+            bytes.Push(u64.From(leaf))
+        }
+        rounds.Push($bytes)
+        last = next
+        round += 1
+    }
+    var out = vec.NewWords()
+    out.Resize(count, 0)
+    var taken = count * 2 - 2
+    var at = rounds.Len()
+    while at > 0 && taken > 0 {
+        at -= 1
+        const bytes = rounds.At(at, copyWords) else {
+            break
+        }
+        const leaves = usize.From(bytes.At(taken - 1))
+        var one usize = 0
+        while one < leaves {
+            out.Set(one, out.At(one) + 1)
+            one += 1
+        }
+        taken = (taken - leaves) * 2
+    }
+    out
+}
+
+fn copyWords(from vec.Words) vec.Words {
+    from.Copy()
+}
+
+// Holds the code of each byte and, at 16, its bits.
+fn codesOf(weights weights) vec.Words {
+    var out = vec.NewWords()
+    out.Resize(weights.all.Len(), 0)
+    var place u64 = 0
+    var weight u64 = 1
+    while weight <= weights.log {
+        var symbol usize = 0
+        while symbol < weights.all.Len() {
+            if weights.all.At(symbol) == weight {
+                const bits = weights.log + 1 - weight
+                const code = place >> (weight - 1)
+                out.Set(symbol, code | (bits << 16))
+                place += power(weight - 1)
+            }
+            symbol += 1
+        }
+        weight += 1
+    }
+    out
+}
+
+// Counts the bits that bytes take with some codes, or gives nothing when a
+// byte has none.
+fn codeCost(weights weights, counts vec.Words) Option<u64> {
+    var out u64 = 0
+    var at usize = 0
+    while at < counts.Len() {
+        if counts.At(at) > 0 {
+            const bits = weights.bits(at)
+            if bits == 0 return .None
+            out += counts.At(at) * bits
+        }
+        at += 1
+    }
+    .Some(out)
+}
+
+// Writes weights the way `readWeights` reads them, or gives nothing when
+// there is no way.
+fn writeWeights(weights weights) Option<octets.Octets> {
+    // The last one follows from the others.
+    const count = weights.all.Len() - 1
+    var out = octets.New()
+    const packed = packWeights(weights.all, count) else {
+        return plainWeights(weights.all, count)
+    }
+    if count <= 128 && packed.Len() > (count + 1) / 2 {
+        return plainWeights(weights.all, count)
+    }
+    if packed.Len() > 127 return .None
+    out.Push(u64.From(packed.Len()))
+    out.Add(packed)
+    .Some(out)
+}
+
+fn plainWeights(all vec.Words, count usize) Option<octets.Octets> {
+    if count > 128 return .None
+    var out = octets.New()
+    out.Push(u64.From(count) + 127)
+    var at usize = 0
+    while at < count {
+        var byte = all.At(at) << 4
+        if at + 1 < count {
+            byte = byte | all.At(at + 1)
+        }
+        out.Push(byte)
+        at += 2
+    }
+    .Some(out)
+}
+
+fn packWeights(all vec.Words, count usize) Option<octets.Octets> {
+    var counts = vec.NewWords()
+    counts.Resize(12, 0)
+    var at usize = 0
+    while at < count {
+        const weight = usize.From(all.At(at))
+        counts.Set(weight, counts.At(weight) + 1)
+        at += 1
+    }
+    while counts.At(counts.Len() - 1) == 0 {
+        discard counts.Pop()
+    }
+    at = 0
+    var kinds = 0
+    while at < counts.Len() {
+        if counts.At(at) > 0 {
+            kinds += 1
+        }
+        at += 1
+    }
+    // One weight alone would take no bits, which nobody could count.
+    if kinds < 2 || count < 3 return .None
+    const small u64 = 5
+    const large u64 = 6
+    const isLong = count > 64
+    const shares = shareOut(counts, large if isLong else small)
+    const coder = newEncoder(shares)
+    var bits = newBitWriter()
+    var states = vec.NewWords()
+    states.Resize(2, 0)
+    at = count
+    while at > 0 {
+        at -= 1
+        const symbol = all.At(at)
+        if at + 2 >= count {
+            states.Set(at % 2, coder.first(symbol))
+        } else {
+            const next = coder.before(states.At(at % 2), symbol, &bits)
+            states.Set(at % 2, next)
+        }
+    }
+    bits.put(states.At(1), shares.log)
+    bits.put(states.At(0), shares.log)
+    bits.put(1, 1)
+    bits.close()
+    var out = octets.New()
+    writeShares(shares, &out)
+    out.Add(bits.out)
+    .Some(out)
+}
+
+// Writes bytes with some codes, from the last one on.
+fn writeCodes(
+    data octets.Octets,
+    from usize,
+    end usize,
+    codes vec.Words
+) octets.Octets {
+    var bits = newBitWriter()
+    var at = end
+    while at > from {
+        at -= 1
+        const code = codes.At(usize.From(data.At(at)))
+        bits.put(code & 65535, code >> 16)
+    }
+    bits.put(1, 1)
+    bits.close()
+    bits.out.Copy()
+}

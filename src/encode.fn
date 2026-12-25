@@ -1,0 +1,521 @@
+package zstd
+
+import octets
+import vec
+import xxhash
+
+fn literalCode(count u64) u64 {
+    if count < 16 return count
+    if count < 24 return 16 + (count - 16) / 2
+    if count < 32 return 20 + (count - 24) / 4
+    if count < 48 return 22 + (count - 32) / 8
+    if count < 64 return 24
+    highBit(count) + 19
+}
+
+fn matchCode(size u64) u64 {
+    if size < 35 return size - 3
+    if size < 43 return 32 + (size - 35) / 2
+    if size < 51 return 36 + (size - 43) / 4
+    if size < 67 return 38 + (size - 51) / 8
+    if size < 99 return 40 + (size - 67) / 16
+    if size < 131 return 42
+    highBit(size - 3) + 36
+}
+
+fn countsOf(data octets.Octets) vec.Words {
+    var out = vec.NewWords()
+    out.Resize(256, 0)
+    var at usize = 0
+    while at < data.Len() {
+        const byte = usize.From(data.At(at))
+        out.Set(byte, out.At(byte) + 1)
+        at += 1
+    }
+    out
+}
+
+fn kindsOf(counts vec.Words) usize {
+    var out usize = 0
+    var at usize = 0
+    while at < counts.Len() {
+        if counts.At(at) > 0 {
+            out += 1
+        }
+        at += 1
+    }
+    out
+}
+
+// Writes the size of loose bytes that are not packed.
+fn putPlainHead(kind u64, size usize, &out octets.Octets) void {
+    const count = u64.From(size)
+    if count < 32 {
+        out.Push(kind | (count << 3))
+        return
+    }
+    if count < 4096 {
+        out.PushLittle(kind | 4 | (count << 4), 2)
+        return
+    }
+    out.PushLittle(kind | 12 | (count << 4), 3)
+}
+
+// Writes the loose bytes of a block in the way that takes least.
+fn putLoose(
+    loose octets.Octets,
+    &memory memory,
+    &out octets.Octets
+) void {
+    const counts = countsOf(loose)
+    const kinds = kindsOf(counts)
+    if kinds == 1 && loose.Len() > 1 {
+        putPlainHead(1, loose.Len(), &out)
+        out.Push(loose.At(0))
+        return
+    }
+    const packed = packLoose(loose, counts, kinds, &memory) else {
+        putPlainHead(0, loose.Len(), &out)
+        out.Add(loose)
+        return
+    }
+    out.Add(packed)
+}
+
+struct choice {
+    weights weights
+    // Holds the weights as they are written, or nothing when they are those
+    // of the block before.
+    head octets.Octets
+    bits u64
+}
+
+fn chooseCodes(
+    counts vec.Words,
+    size usize,
+    memory memory
+) Option<choice> {
+    const fresh = freshCodes(counts, size)
+    const old = oldCodes(counts, memory.codes) else {
+        return fresh
+    }
+    const new_ = fresh else {
+        return .Some(old)
+    }
+    if old.bits <= new_.bits return .Some(old)
+    .Some(new_)
+}
+
+fn oldCodes(counts vec.Words, held Option<weights>) Option<choice> {
+    const weights = copyWeights(held) else {
+        return .None
+    }
+    const bits = codeCost(weights, counts) else {
+        return .None
+    }
+    .Some(choice { weights = weights head = octets.New() bits = bits })
+}
+
+fn freshCodes(counts vec.Words, size usize) Option<choice> {
+    if size < 32 return .None
+    const weights = weightsFor(counts)
+    const head = writeWeights(weights) else {
+        return .None
+    }
+    const bits = codeCost(weights, counts) else {
+        return .None
+    }
+    const all = bits + u64.From(head.Len()) * 8
+    .Some(choice { weights = weights head = head bits = all })
+}
+
+fn packLoose(
+    loose octets.Octets,
+    counts vec.Words,
+    kinds usize,
+    &memory memory
+) Option<octets.Octets> {
+    const size = loose.Len()
+    if kinds < 2 || size < 8 return .None
+    const chosen = chooseCodes(counts, size, memory) else {
+        return .None
+    }
+    if chosen.bits / 8 + 8 >= u64.From(size) return .None
+    const codes = codesOf(chosen.weights)
+    var body = chosen.head.Copy()
+    const isOne = size < 256
+    if isOne {
+        body.Add(writeCodes(loose, 0, size, codes))
+    } else {
+        putFour(loose, codes, &body)
+    }
+    if body.Len() + 5 >= size return .None
+    var kind u64 = 2
+    if chosen.head.Len() == 0 {
+        kind = 3
+    }
+    var out = octets.New()
+    putPackedHead(kind, size, body.Len(), isOne, &out)
+    out.Add(body)
+    memory.codes = .Some(chosen.weights.copy())
+    .Some(out)
+}
+
+fn putFour(loose octets.Octets, codes vec.Words, &body octets.Octets) void {
+    const each = (loose.Len() + 3) / 4
+    var parts = octets.New()
+    var at usize = 0
+    while at < 4 {
+        const from = each * at
+        var end = from + each
+        if at == 3 {
+            end = loose.Len()
+        }
+        const part = writeCodes(loose, from, end, codes)
+        if at < 3 {
+            body.PushLittle(u64.From(part.Len()), 2)
+        }
+        parts.Add(part)
+        at += 1
+    }
+    body.Add(parts)
+}
+
+fn putPackedHead(
+    kind u64,
+    size usize,
+    packed usize,
+    isOne bool,
+    &out octets.Octets
+) void {
+    const all = u64.From(size)
+    const less = u64.From(packed)
+    if all < 1024 && less < 1024 {
+        const one u64 = 0
+        const four u64 = 4
+        const form = one if isOne else four
+        out.PushLittle(kind | form | (all << 4) | (less << 14), 3)
+        return
+    }
+    if all < 16384 && less < 16384 {
+        out.PushLittle(kind | 8 | (all << 4) | (less << 18), 4)
+        return
+    }
+    out.PushLittle(kind | 12 | (all << 4) | (less << 22), 5)
+}
+
+// The table for one of the three kinds of codes.
+struct table {
+    mode u64
+    coder encoder
+    head octets.Octets
+}
+
+// Chooses the table that takes the fewest bits, and remembers it.
+fn chooseTable(
+    codes vec.Words,
+    kind tableKind,
+    plain shares,
+    &held Option<shares>
+) table {
+    var counts = vec.NewWords()
+    var at usize = 0
+    while at < codes.Len() {
+        const code = usize.From(codes.At(at))
+        if code >= counts.Len() {
+            counts.Resize(code + 1, 0)
+        }
+        counts.Set(code, counts.At(code) + 1)
+        at += 1
+    }
+    const kinds = kindsOf(counts)
+    var mode u64 = 0
+    var shares = plain.copy()
+    var head = octets.New()
+    var bits u64 = 18446744073709551615
+    const known = costOf(plain, counts)
+    match known {
+        Some(cost): {
+            bits = cost
+        }
+        None: {}
+    }
+    const old = oldShares(counts, held)
+    match old {
+        Some(found): {
+            if found.cost < bits {
+                bits = found.cost
+                shares = found.shares.copy()
+                mode = 3
+            }
+        }
+        None: {}
+    }
+    if kinds == 1 && bits > 8 {
+        var all = vec.NewWords()
+        all.Resize(counts.Len() - 1, 1)
+        all.Push(2)
+        shares = shares { all = all log = 0 }
+        head.Push(u64.From(counts.Len() - 1))
+        mode = 1
+    }
+    if kinds > 1 {
+        const fresh = freshShares(counts, codes.Len(), kinds, kind.log)
+        if fresh.cost < bits {
+            shares = fresh.shares.copy()
+            head = octets.New()
+            writeShares(shares, &head)
+            mode = 2
+        }
+    }
+    held = .Some(shares.copy())
+    table { mode = mode coder = newEncoder(shares) head = head }
+}
+
+struct costed {
+    shares shares
+    cost u64
+}
+
+fn oldShares(counts vec.Words, held Option<shares>) Option<costed> {
+    const shares = copyShares(held) else {
+        return .None
+    }
+    if shares.log == 0 return .None
+    const cost = costOf(shares, counts) else {
+        return .None
+    }
+    .Some(costed { shares = shares cost = cost })
+}
+
+fn freshShares(
+    counts vec.Words,
+    size usize,
+    kinds usize,
+    most u64
+) costed {
+    var log = most
+    const enough = highBit(u64.From(size)) + 1
+    if enough < log {
+        log = enough
+    }
+    if log < 5 {
+        log = 5
+    }
+    while usize.From(power(log)) < kinds * 2 && log < most {
+        log += 1
+    }
+    const shares = shareOut(counts, log)
+    var head = octets.New()
+    writeShares(shares, &head)
+    var cost = u64.From(head.Len()) * 8
+    const body = costOf(shares, counts) else {
+        return costed { shares = shares cost = 18446744073709551615 }
+    }
+    cost += body
+    costed { shares = shares cost = cost }
+}
+
+fn putCount(count usize, &out octets.Octets) void {
+    const all = u64.From(count)
+    if all < 128 {
+        out.Push(all)
+        return
+    }
+    if all < 32512 {
+        out.Push((all >> 8) + 128)
+        out.Push(all & 255)
+        return
+    }
+    out.Push(255)
+    out.PushLittle(all - 32512, 2)
+}
+
+// Writes the repeats of a block.
+fn putSequences(
+    all sequences,
+    &memory memory,
+    &out octets.Octets
+) void {
+    const count = all.counts.Len()
+    putCount(count, &out)
+    if count == 0 {
+        return
+    }
+    var literals = vec.NewWords()
+    var matches = vec.NewWords()
+    var offsets = vec.NewWords()
+    var at usize = 0
+    while at < count {
+        literals.Push(literalCode(all.counts.At(at)))
+        matches.Push(matchCode(all.sizes.At(at)))
+        offsets.Push(highBit(all.values.At(at)))
+        at += 1
+    }
+    const ofLiterals = chooseTable(
+        literals,
+        tableKind { most = 35 log = 9 },
+        plainLiterals(),
+        &memory.literals
+    )
+    const ofOffsets = chooseTable(
+        offsets,
+        tableKind { most = 31 log = 8 },
+        plainOffsets(),
+        &memory.offsets
+    )
+    const ofMatches = chooseTable(
+        matches,
+        tableKind { most = 52 log = 9 },
+        plainMatches(),
+        &memory.matches
+    )
+    out.Push(
+        (ofLiterals.mode << 6) | (ofOffsets.mode << 4) | (ofMatches.mode << 2)
+    )
+    out.Add(ofLiterals.head)
+    out.Add(ofOffsets.head)
+    out.Add(ofMatches.head)
+    var bits = newBitWriter()
+    var literal u64 = 0
+    var match_ u64 = 0
+    var offset u64 = 0
+    at = count
+    while at > 0 {
+        at -= 1
+        const short = literals.At(at)
+        const long = matches.At(at)
+        const far = offsets.At(at)
+        if at + 1 == count {
+            literal = ofLiterals.coder.first(short)
+            match_ = ofMatches.coder.first(long)
+            offset = ofOffsets.coder.first(far)
+        } else {
+            offset = ofOffsets.coder.before(offset, far, &bits)
+            match_ = ofMatches.coder.before(match_, long, &bits)
+            literal = ofLiterals.coder.before(literal, short, &bits)
+        }
+        const shortRange = literalRange(short)
+        const longRange = matchRange(long)
+        bits.put(all.counts.At(at) - shortRange.base, shortRange.bits)
+        bits.put(all.sizes.At(at) - longRange.base, longRange.bits)
+        bits.put(all.values.At(at) - power(far), far)
+    }
+    bits.put(match_, ofMatches.coder.shares.log)
+    bits.put(offset, ofOffsets.coder.shares.log)
+    bits.put(literal, ofLiterals.coder.shares.log)
+    bits.put(1, 1)
+    bits.close()
+    out.Add(bits.out)
+}
+
+fn isSame(data octets.Octets, from usize, end usize) bool {
+    data.Alike(from, from + 1, end - from - 1) == end - from - 1
+}
+
+fn putBlock(
+    data octets.Octets,
+    from usize,
+    end usize,
+    isLast bool,
+    &find finder,
+    &memory memory,
+    &out octets.Octets
+) void {
+    const size = u64.From(end - from)
+    const last u64 = 1
+    const more u64 = 0
+    const mark = last if isLast else more
+    if size > 3 && isSame(data, from, end) {
+        out.PushLittle(mark | 2 | (size << 3), 3)
+        out.Push(data.At(from))
+        return
+    }
+    var next = memory.copy()
+    const all = findAll(data, from, end, &find, &next)
+    var body = octets.New()
+    putLoose(all.loose, &next, &body)
+    putSequences(all, &next, &body)
+    if body.Len() >= end - from {
+        // The reader forgets nothing over a plain block, and learns nothing.
+        out.PushLittle(mark | (size << 3), 3)
+        out.AddPart(data, from, end)
+        return
+    }
+    memory = next
+    out.PushLittle(mark | 4 | (u64.From(body.Len()) << 3), 3)
+    out.Add(body)
+}
+
+fn putFrameHead(size usize, id u64, window usize, &out octets.Octets) void {
+    out.PushLittle(4247762216, 4)
+    const count = u64.From(size)
+    const form = sizeForm(count)
+    const isWhole = size <= window
+    var flags = (form << 6) | 4
+    if isWhole {
+        flags = flags | 32
+    }
+    if id > 0 {
+        flags = flags | 3
+    }
+    out.Push(flags)
+    if !isWhole {
+        out.Push((highBit(u64.From(window)) - 10) << 3)
+    }
+    if id > 0 {
+        out.PushLittle(id, 4)
+    }
+    const hidden u64 = 256
+    const none u64 = 0
+    const less = hidden if form == 1 else none
+    out.PushLittle(count - less, usize.From(power(form)))
+}
+
+// Tells in how many bytes the size stands, as a power of two.
+fn sizeForm(count u64) u64 {
+    if count < 256 return 0
+    if count < 65792 return 1
+    if count < 4294967296 return 2
+    3
+}
+
+// Packs data into a frame that the `zstd` program and others read, with a
+// checksum.
+fn Compress(data octets.Octets, level Level) octets.Octets {
+    const none = Dictionary {
+        id = 0
+        content = octets.New()
+        memory = newMemory()
+    }
+    CompressWith(data, none, level)
+}
+
+// Packs data with a dictionary, which the reader needs too.
+fn CompressWith(
+    data octets.Octets,
+    dictionary Dictionary,
+    level Level
+) octets.Octets {
+    var out = octets.New()
+    putFrameHead(data.Len(), dictionary.id, reachOf(level), &out)
+    var all = dictionary.content.Copy()
+    all.Add(data)
+    var memory = dictionary.memory.copy()
+    var find = newFinder(level, all.Len())
+    const start = dictionary.content.Len()
+    noteAll(all, 0, start, all.Len(), &find)
+    var at = start
+    var isLast = false
+    while !isLast {
+        var end = at + 131072
+        if end >= all.Len() {
+            end = all.Len()
+            isLast = true
+        }
+        putBlock(all, at, end, isLast, &find, &memory, &out)
+        at = end
+    }
+    out.PushLittle(xxhash.Sum64(data, 0) & 0xFFFFFFFF, 4)
+    out
+}

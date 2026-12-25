@@ -1,0 +1,493 @@
+package zstd
+
+import octets
+import vec
+
+// What a block may take over from the one before it, or from a dictionary.
+struct memory {
+    codes Option<weights>
+    literals Option<shares>
+    offsets Option<shares>
+    matches Option<shares>
+    first u64
+    second u64
+    third u64
+
+    fn copy(self) memory {
+        memory {
+            codes = copyWeights(self.codes)
+            literals = copyShares(self.literals)
+            offsets = copyShares(self.offsets)
+            matches = copyShares(self.matches)
+            first = self.first
+            second = self.second
+            third = self.third
+        }
+    }
+}
+
+fn copyWeights(from Option<weights>) Option<weights> {
+    match from {
+        Some(held): .Some(held.copy())
+        None: .None
+    }
+}
+
+fn copyShares(from Option<shares>) Option<shares> {
+    match from {
+        Some(held): .Some(held.copy())
+        None: .None
+    }
+}
+
+fn newMemory() memory {
+    memory {
+        codes = .None
+        literals = .None
+        offsets = .None
+        matches = .None
+        first = 1
+        second = 4
+        third = 8
+    }
+}
+
+// The parts of a block that is unpacked.
+struct unpacker {
+    memory memory
+    // Holds the bytes that stand between the repeats.
+    loose octets.Octets
+    out octets.Octets
+    // Is where the frame starts in the output.
+    base usize
+    limit usize
+}
+
+
+struct literalsHead {
+    kind u64
+    // Counts the bytes, and those that they are packed into.
+    size usize
+    packed usize
+    streams usize
+    start usize
+}
+
+fn literalsHeadAt(
+    data octets.Octets,
+    from usize,
+    end usize
+) Option<literalsHead> {
+    if from >= end return .None
+    const kind = data.At(from) & 3
+    const form = (data.At(from) >> 2) & 3
+    if kind < 2 return plainHeadAt(data, from, end, form)
+    var bytes usize = 3
+    var bits u64 = 10
+    if form == 2 {
+        bytes = 4
+        bits = 14
+    }
+    if form == 3 {
+        bytes = 5
+        bits = 18
+    }
+    if from + bytes > end return .None
+    const word = data.Little(from, bytes) >> 4
+    const mask = power(bits) - 1
+    const one usize = 1
+    const four usize = 4
+    .Some(literalsHead {
+        kind = kind
+        size = usize.From(word & mask)
+        packed = usize.From((word >> bits) & mask)
+        streams = one if form == 0 else four
+        start = from + bytes
+    })
+}
+
+// Reads the start of loose bytes that are not packed, or all the same.
+fn plainHeadAt(
+    data octets.Octets,
+    from usize,
+    end usize,
+    form u64
+) Option<literalsHead> {
+    var bytes usize = 1
+    var skip u64 = 3
+    if form == 1 {
+        bytes = 2
+        skip = 4
+    }
+    if form == 3 {
+        bytes = 3
+        skip = 4
+    }
+    if from + bytes > end return .None
+    const kind = data.At(from) & 3
+    const size = usize.From(data.Little(from, bytes) >> skip)
+    const packed = size if kind == 0 else 1
+    .Some(literalsHead {
+        kind = kind
+        size = size
+        packed = packed
+        streams = 1
+        start = from + bytes
+    })
+}
+
+methods unpacker {
+    // Reads the loose bytes of a block and returns where the rest starts, or
+    // nothing when they are damaged.
+    fn literals(
+        &self,
+        data octets.Octets,
+        from usize,
+        end usize
+    ) Option<usize> {
+        self.loose.Clear()
+        const head = literalsHeadAt(data, from, end) else {
+            return .None
+        }
+        const stop = head.start + head.packed
+        if stop > end || head.size > 131072 return .None
+        if head.kind == 0 {
+            self.loose.AddPart(data, head.start, stop)
+            return .Some(stop)
+        }
+        if head.kind == 1 {
+            self.loose.Resize(head.size, data.At(head.start))
+            return .Some(stop)
+        }
+        var start = head.start
+        if head.kind == 2 {
+            const read = readWeights(data, start, stop) else {
+                return .None
+            }
+            start = read.end
+            self.memory.codes = .Some(read.weights.copy())
+        }
+        const codes = copyWeights(self.memory.codes) else {
+            return .None
+        }
+        const table = codeTable(codes)
+        if head.streams == 1 {
+            const isRight = readCodes(
+                data,
+                start,
+                stop,
+                head.size,
+                table,
+                codes.log,
+                &self.loose
+            )
+            if !isRight return .None
+            return .Some(stop)
+        }
+        if !self.four(data, start, stop, head.size, table, codes.log) {
+            return .None
+        }
+        .Some(stop)
+    }
+
+    // Reads four streams, whose sizes stand before them.
+    fn four(
+        &self,
+        data octets.Octets,
+        from usize,
+        end usize,
+        size usize,
+        table vec.Words,
+        log u64
+    ) bool {
+        if from + 6 > end return false
+        const each = (size + 3) / 4
+        var start = from + 6
+        var part usize = 0
+        while part < 4 {
+            var stop = end
+            var count = each
+            if part < 3 {
+                stop = start + usize.From(data.Little(from + part * 2, 2))
+            } else {
+                if each * 3 > size return false
+                count = size - each * 3
+            }
+            if stop > end return false
+            const isRight = readCodes(
+                data,
+                start,
+                stop,
+                count,
+                table,
+                log,
+                &self.loose
+            )
+            if !isRight return false
+            start = stop
+            part += 1
+        }
+        true
+    }
+
+    fn room(self, size usize) bool {
+        size <= self.limit - self.out.Len()
+    }
+}
+
+// How a table of a block is told.
+struct tableRead {
+    decoder decoder
+    end usize
+}
+
+struct tableKind {
+    // Holds the largest symbol and the largest table that are allowed.
+    most usize
+    log u64
+}
+
+fn readTable(
+    data octets.Octets,
+    from usize,
+    end usize,
+    mode u64,
+    kind tableKind,
+    plain shares,
+    &held Option<shares>
+) Option<tableRead> {
+    if mode == 0 {
+        held = .Some(plain.copy())
+        return .Some(tableRead { decoder = newDecoder(plain) end = from })
+    }
+    if mode == 1 {
+        if from >= end return .None
+        const symbol = data.At(from)
+        if symbol > u64.From(kind.most) return .None
+        // One symbol that fills a table of one state.
+        var all = vec.NewWords()
+        all.Resize(usize.From(symbol), 1)
+        all.Push(2)
+        held = .Some(shares { all = all log = 0 })
+        return .Some(tableRead { decoder = onlyOne(symbol) end = from + 1 })
+    }
+    if mode == 2 {
+        const read = readShares(data, from, end, kind.most, kind.log) else {
+            return .None
+        }
+        held = .Some(read.shares.copy())
+        return .Some(tableRead {
+            decoder = newDecoder(read.shares)
+            end = read.end
+        })
+    }
+    const known = copyShares(held) else {
+        return .None
+    }
+    .Some(tableRead { decoder = newDecoder(known) end = from })
+}
+
+// What a code of a length stands for: the least length, and the bits that are
+// added to it.
+struct range {
+    base u64
+    bits u64
+}
+
+fn literalRange(code u64) range {
+    if code < 16 return range { base = code bits = 0 }
+    if code < 20 return range { base = 16 + (code - 16) * 2 bits = 1 }
+    if code < 22 return range { base = 24 + (code - 20) * 4 bits = 2 }
+    if code < 24 return range { base = 32 + (code - 22) * 8 bits = 3 }
+    if code == 24 return range { base = 48 bits = 4 }
+    const bits = code - 19
+    range { base = power(bits) bits = bits }
+}
+
+fn matchRange(code u64) range {
+    if code < 32 return range { base = code + 3 bits = 0 }
+    if code < 36 return range { base = 35 + (code - 32) * 2 bits = 1 }
+    if code < 38 return range { base = 43 + (code - 36) * 4 bits = 2 }
+    if code < 40 return range { base = 51 + (code - 38) * 8 bits = 3 }
+    if code < 42 return range { base = 67 + (code - 40) * 16 bits = 4 }
+    if code == 42 return range { base = 99 bits = 5 }
+    const bits = code - 36
+    range { base = (power(bits)) + 3 bits = bits }
+}
+
+methods memory {
+    // Turns the number of a sequence into a distance and remembers it. Returns
+    // 0 when it is damaged.
+    fn distance(&self, value u64, hasLiterals bool) u64 {
+        if value > 3 {
+            self.third = self.second
+            self.second = self.first
+            self.first = value - 3
+            return value - 3
+        }
+        const shift u64 = 0
+        const other u64 = 1
+        const place = value - 1 + (shift if hasLiterals else other)
+        if place == 0 return self.first
+        var out = self.second
+        if place == 2 {
+            out = self.third
+        }
+        if place == 3 {
+            out = self.first - 1
+        }
+        if place > 1 {
+            self.third = self.second
+        }
+        self.second = self.first
+        self.first = out
+        out
+    }
+}
+
+methods unpacker {
+    // Unpacks a block, and tells what is wrong with it or nothing.
+    fn block(&self, data octets.Octets, from usize, end usize) String {
+        const damaged = "a block is damaged"
+        const next = self.literals(data, from, end) else {
+            return damaged
+        }
+        if next >= end return damaged
+        const head = countAt(data, next, end) else {
+            return damaged
+        }
+        if head.count == 0 {
+            if head.end != end return damaged
+            return self.rest(0)
+        }
+        const isRight = self.sequences(data, head, end)
+        if isRight == "" || isRight == tooLarge() return isRight
+        damaged
+    }
+
+    // Adds the loose bytes from a place on.
+    fn rest(&self, from usize) String {
+        if !self.room(self.loose.Len() - from) return tooLarge()
+        self.out.AddPart(self.loose, from, self.loose.Len())
+        ""
+    }
+
+    fn sequences(&self, data octets.Octets, head counted, end usize) String {
+        const damaged = "damaged"
+        const modes = head.modes
+        const literals = readTable(
+            data,
+            head.end,
+            end,
+            modes >> 6,
+            tableKind { most = 35 log = 9 },
+            plainLiterals(),
+            &self.memory.literals
+        ) else {
+            return damaged
+        }
+        const offsets = readTable(
+            data,
+            literals.end,
+            end,
+            (modes >> 4) & 3,
+            tableKind { most = 31 log = 8 },
+            plainOffsets(),
+            &self.memory.offsets
+        ) else {
+            return damaged
+        }
+        const matches = readTable(
+            data,
+            offsets.end,
+            end,
+            (modes >> 2) & 3,
+            tableKind { most = 52 log = 9 },
+            plainMatches(),
+            &self.memory.matches
+        ) else {
+            return damaged
+        }
+        const start = newBackward(data, matches.end, end) else {
+            return damaged
+        }
+        var bits = start
+        var literal = usize.From(bits.take(data, literals.decoder.log))
+        var offset = usize.From(bits.take(data, offsets.decoder.log))
+        var match_ = usize.From(bits.take(data, matches.decoder.log))
+        var used usize = 0
+        var left = head.count
+        while left > 0 {
+            const literalEntry = literals.decoder.states.At(literal)
+            const offsetEntry = offsets.decoder.states.At(offset)
+            const matchEntry = matches.decoder.states.At(match_)
+            const code = offsetEntry & 255
+            const value = (power(code)) + bits.take(data, code)
+            const long = matchRange(matchEntry & 255)
+            const size = usize.From(long.base + bits.take(data, long.bits))
+            const short = literalRange(literalEntry & 255)
+            const count = usize.From(short.base + bits.take(data, short.bits))
+            const wrong = self.sequence(used, count, value, size)
+            if wrong != "" return wrong
+            used += count
+            left -= 1
+            if left > 0 {
+                literal = follow(literalEntry, &bits, data)
+                match_ = follow(matchEntry, &bits, data)
+                offset = follow(offsetEntry, &bits, data)
+            }
+        }
+        if bits.left != 0 || bits.isOver return damaged
+        self.rest(used)
+    }
+
+    // Adds loose bytes and a repeat.
+    fn sequence(
+        &self,
+        used usize,
+        count usize,
+        value u64,
+        size usize
+    ) String {
+        if count > self.loose.Len() - used return "damaged"
+        if !self.room(count) || !self.room(count + size) return tooLarge()
+        self.out.AddPart(self.loose, used, used + count)
+        const distance = usize.From(self.memory.distance(value, count > 0))
+        const isFar = distance > self.out.Len() - self.base
+        if distance == 0 || isFar return "damaged"
+        self.out.Repeat(distance, size)
+        ""
+    }
+}
+
+fn tooLarge() String {
+    "data is larger than allowed"
+}
+
+// The count of sequences and how their tables are told.
+struct counted {
+    count usize
+    modes u64
+    end usize
+}
+
+fn countAt(data octets.Octets, from usize, end usize) Option<counted> {
+    const first = data.At(from)
+    if first == 0 return .Some(counted { count = 0 modes = 0 end = from + 1 })
+    var count = first
+    var at = from + 1
+    if first >= 128 {
+        if from + 3 > end return .None
+        if first == 255 {
+            count = data.Little(from + 1, 2) + 32512
+            at = from + 3
+        } else {
+            count = ((first - 128) << 8) + data.At(from + 1)
+            at = from + 2
+        }
+    }
+    if at >= end return .None
+    const modes = data.At(at)
+    if (modes & 3) != 0 return .None
+    .Some(counted { count = usize.From(count) modes = modes end = at + 1 })
+}

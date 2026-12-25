@@ -1,0 +1,141 @@
+package zstd
+
+import octets
+import std.text
+
+fn unpacked(data octets.Octets, limit usize) octets.Octets {
+    const out = Decompress(data, limit) else reason {
+        panic(reason)
+    }
+    out
+}
+
+fn refusal(data octets.Octets, limit usize) String {
+    match Decompress(data, limit) {
+        Ok(found): ""
+        Err(reason): reason
+    }
+}
+
+test "packed data comes back" {
+    const dictionary = dictionaryOf("dictionary.bin")
+    const levels [3]Level = [.Fast, .Good, .Best]
+    entries().Each(fn(at usize, one entry) void capture(levels, dictionary) {
+        const data = DecompressWith(one.packed, dictionary, 1000000) else {
+            panic("not unpacked")
+        }
+        if at % 5 > 0 && at < 60 {
+            return
+        }
+        for level in levels {
+            const small = Compress(data, level)
+            expect(unpacked(small, data.Len()).Equal(data))
+            if one.needs {
+                const less = CompressWith(data, dictionary, level)
+                const again = DecompressWith(
+                    less,
+                    dictionary,
+                    data.Len()
+                ) else reason {
+                    panic(reason)
+                }
+                expect(again.Equal(data))
+                expect(less.Len() < small.Len() * 3 / 4)
+            }
+        }
+    })
+}
+
+test "damage is noticed" {
+    const words = "data that is short, but not too short for what is packed"
+    const data = octets.FromText(words + words + words)
+    const small = Compress(data, .Best)
+    expect(small.Len() < 90)
+    var at usize = 0
+    while at < small.Len() {
+        var bit u64 = 1
+        while bit < 256 {
+            var other = small.Copy()
+            other.Set(at, small.At(at) ^ bit)
+            // One bit has no meaning yet, and one only hides the size.
+            match Decompress(other, 100000) {
+                Ok(found): {
+                    expect(found.Equal(data) && at == 4)
+                    expect(bit == 16 || bit == 32)
+                }
+                Err(reason): {}
+            }
+            bit *= 2
+        }
+        expect(at == 0 || refusal(small.Part(0, at), 100000) != "")
+        at += 1
+    }
+    expect(refusal(small, data.Len() - 1) == "data is larger than allowed")
+    expect(refusal(octets.New(), 10) == "data ends too early")
+}
+
+test "a small file cannot fill the memory" {
+    var zeros = octets.New()
+    zeros.Resize(5000000, 0)
+    const small = Compress(zeros, .Good)
+    expect(small.Len() < 200)
+    expect(refusal(small, 4999999) == "data is larger than allowed")
+    expect(unpacked(small, 5000000).Equal(zeros))
+}
+
+test "the right dictionary is needed" {
+    const dictionary = dictionaryOf("dictionary.bin")
+    const line = "{\"id\":1,\"name\":\"the of\",\"city\":\"Rome\"}"
+    const data = octets.FromText(line)
+    const small = CompressWith(data, dictionary, .Good)
+    expect(dictionary.ID() > 0)
+    expect(text.StartsWith(refusal(small, 1000), "the data needs the dict"))
+    const plain = ReadDictionary(data) else reason {
+        panic(reason)
+    }
+    expect(plain.ID() == 0)
+    const less = CompressWith(data, plain, .Good)
+    expect(less.Len() < 30 && refusal(less, 1000) != "")
+    const again = DecompressWith(less, plain, 1000) else reason {
+        panic(reason)
+    }
+    expect(again.Equal(data))
+    const file = fileOf("dictionary.bin")
+    match ReadDictionary(file.Part(0, 100)) {
+        Ok(found): panic("a damaged dictionary was taken")
+        Err(reason): expect(reason == "the dictionary is damaged")
+    }
+}
+
+// Numbers that look random and are always the same.
+struct dice {
+    state u64
+
+    fn roll(&self, most u64) u64 {
+        const next = (self.state * 48271) % 2147483647
+        self.state = next
+        next % most
+    }
+}
+
+test "data of all shapes comes back" {
+    var dice = dice { state = 11 }
+    const levels [3]Level = [.Fast, .Good, .Best]
+    var round u64 = 0
+    while round < 400 {
+        var data = octets.New()
+        const kinds = dice.roll(256) + 1
+        const size = usize.From(dice.roll(3000))
+        while data.Len() < size {
+            if data.Len() > 9 && dice.roll(4) == 0 {
+                const far = usize.From(dice.roll(u64.From(data.Len()))) + 1
+                data.Repeat(far, usize.From(dice.roll(200) + 1))
+            } else {
+                data.Push(dice.roll(kinds))
+            }
+        }
+        const small = Compress(data, levels[usize.From(round % 3)])
+        expect(unpacked(small, data.Len()).Equal(data))
+        round += 1
+    }
+}

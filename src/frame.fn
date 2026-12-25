@@ -1,0 +1,284 @@
+package zstd
+
+import octets
+import std.format
+import xxhash
+
+// What stands before the blocks of a frame.
+struct frameHead {
+    // Holds how far back repeats may reach.
+    window u64
+    size Option<u64>
+    dictionary u64
+    hasSum bool
+    end usize
+}
+
+fn frameHeadAt(data octets.Octets, from usize) Option<frameHead> {
+    if from + 2 > data.Len() return .None
+    const flags = data.At(from)
+    // The reserved bit must be zero.
+    if (flags & 8) != 0 return .None
+    const isWhole = (flags & 32) != 0
+    const sizes [4]usize = [0, 1, 2, 4]
+    const idSize = sizes[usize.From(flags & 3)]
+    var sizeSize = power(flags >> 6)
+    if sizeSize == 1 && !isWhole {
+        sizeSize = 0
+    }
+    var at = from + 1
+    var window u64 = 0
+    if !isWhole {
+        const byte = data.At(at)
+        const base = power((byte >> 3) + 10)
+        window = base + base / 8 * (byte & 7)
+        at += 1
+    }
+    const end = at + idSize + usize.From(sizeSize)
+    if end > data.Len() return .None
+    var id u64 = 0
+    if idSize > 0 {
+        id = data.Little(at, idSize)
+    }
+    at += idSize
+    const size = sizeAt(data, at, sizeSize)
+    if isWhole {
+        window = orNothing(size)
+    }
+    .Some(frameHead {
+        window = window
+        size = size
+        dictionary = id
+        hasSum = (flags & 4) != 0
+        end = end
+    })
+}
+
+fn sizeAt(data octets.Octets, at usize, bytes u64) Option<u64> {
+    if bytes == 0 return .None
+    const size = data.Little(at, usize.From(bytes))
+    if bytes == 2 return .Some(size + 256)
+    .Some(size)
+}
+
+fn orNothing(value Option<u64>) u64 {
+    match value {
+        Some(held): held
+        None: 0
+    }
+}
+
+// Bytes that packed data may repeat though they are not in it. Small texts that
+// are alike get much smaller with one.
+struct Dictionary {
+    id u64
+    content octets.Octets
+    memory memory
+
+    // Returns the number of the dictionary, or 0 when it has none.
+    fn ID(self) u64 {
+        self.id
+    }
+}
+
+// Reads a dictionary as `zstd --train` makes it. Any other bytes are taken as
+// they are.
+fn ReadDictionary(data octets.Octets) Result<Dictionary, String> {
+    if data.Len() < 8 || data.Little(0, 4) != 3962610743 {
+        return .Ok(Dictionary {
+            id = 0
+            content = data.Copy()
+            memory = newMemory()
+        })
+    }
+    const out = tablesOf(data) else {
+        return .Err("the dictionary is damaged")
+    }
+    .Ok(out)
+}
+
+fn tablesOf(data octets.Octets) Option<Dictionary> {
+    const end = data.Len()
+    const codes = readWeights(data, 8, end) else {
+        return .None
+    }
+    const offsets = readShares(data, codes.end, end, 31, 8) else {
+        return .None
+    }
+    const matches = readShares(data, offsets.end, end, 52, 9) else {
+        return .None
+    }
+    const literals = readShares(data, matches.end, end, 35, 9) else {
+        return .None
+    }
+    const at = literals.end
+    if at + 12 > end return .None
+    const first = data.Little(at, 4)
+    const second = data.Little(at + 4, 4)
+    const third = data.Little(at + 8, 4)
+    const content = data.Part(at + 12, end)
+    const size = u64.From(content.Len())
+    const isFar = first > size || second > size || third > size
+    if isFar || first == 0 || second == 0 || third == 0 return .None
+    .Some(Dictionary {
+        id = data.Little(4, 4)
+        content = content
+        memory = memory {
+            codes = .Some(codes.weights.copy())
+            literals = .Some(literals.shares.copy())
+            offsets = .Some(offsets.shares.copy())
+            matches = .Some(matches.shares.copy())
+            first = first
+            second = second
+            third = third
+        }
+    })
+}
+
+// Unpacks data that the `zstd` program or this package made, of one frame or
+// of several. It never returns more bytes than the limit, whatever the data
+// says.
+fn Decompress(
+    data octets.Octets,
+    limit usize
+) Result<octets.Octets, String> {
+    const none = Dictionary {
+        id = 0
+        content = octets.New()
+        memory = newMemory()
+    }
+    DecompressWith(data, none, limit)
+}
+
+// Unpacks data that was packed with a dictionary.
+fn DecompressWith(
+    data octets.Octets,
+    dictionary Dictionary,
+    limit usize
+) Result<octets.Octets, String> {
+    var out = octets.New()
+    var at usize = 0
+    var count = 0
+    while at < data.Len() {
+        if data.Len() - at < 8 return .Err("data ends too early")
+        const mark = data.Little(at, 4)
+        // Frames for other programs are left out.
+        if (mark >> 4) == 25481893 {
+            const size = usize.From(data.Little(at + 4, 4))
+            if size > data.Len() - at - 8 return .Err("data ends too early")
+            at += 8 + size
+            count += 1
+            continue
+        }
+        if mark != 4247762216 return .Err("this is not packed with zstd")
+        const head = frameHeadAt(data, at + 4) else {
+            return .Err("the start of a frame is damaged")
+        }
+        const used = frame(data, head, dictionary, limit, &out)
+        const end = used else reason {
+            return .Err(reason)
+        }
+        at = end
+        count += 1
+    }
+    if count == 0 return .Err("data ends too early")
+    .Ok(out)
+}
+
+// Unpacks a frame and returns where it ends.
+fn frame(
+    data octets.Octets,
+    head frameHead,
+    dictionary Dictionary,
+    limit usize,
+    &out octets.Octets
+) Result<usize, String> {
+    if head.dictionary != 0 && head.dictionary != dictionary.id {
+        return .Err("the data needs the dictionary " +
+            format.U64(head.dictionary))
+    }
+    const before = dictionary.content.Len()
+    var unpacker = unpacker {
+        memory = dictionary.memory.copy()
+        loose = octets.New()
+        out = dictionary.content.Copy()
+        base = 0
+        limit = before + (limit - out.Len())
+    }
+    const blocks = unpacker.blocks(data, head) else reason {
+        return .Err(reason)
+    }
+    var at = blocks
+    const whole = unpacker.out.Len() - before
+    if !isSize(head.size, whole) return .Err("the size is not as told")
+    if head.hasSum {
+        if at + 4 > data.Len() return .Err("data ends too early")
+        const sum = sumOf(unpacker.out, before) & 0xFFFFFFFF
+        if sum != data.Little(at, 4) return .Err("the checksum is wrong")
+        at += 4
+    }
+    out.AddPart(unpacker.out, before, unpacker.out.Len())
+    .Ok(at)
+}
+
+fn blockSize(kind u64, size usize) usize {
+    if kind == 1 return 1
+    size
+}
+
+fn blockLimit(window u64) usize {
+    if window > 131072 return 131072
+    usize.From(window)
+}
+
+fn isSize(told Option<u64>, size usize) bool {
+    match told {
+        Some(wanted): wanted == u64.From(size)
+        None: true
+    }
+}
+
+fn sumOf(data octets.Octets, from usize) u64 {
+    if from == 0 return xxhash.Sum64(data, 0)
+    xxhash.Sum64(data.Part(from, data.Len()), 0)
+}
+
+methods unpacker {
+    // Adds all blocks of a frame and returns where they end.
+    fn blocks(&self, data octets.Octets, head frameHead) Result<usize, String> {
+        const most = blockLimit(head.window)
+        var at = head.end
+        var isLast = false
+        while !isLast {
+            if at + 3 > data.Len() return .Err("data ends too early")
+            const word = data.Little(at, 3)
+            at += 3
+            isLast = (word & 1) == 1
+            const size = usize.From(word >> 3)
+            const kind = (word >> 1) & 3
+            const packed = blockSize(kind, size)
+            if packed > data.Len() - at return .Err("data ends too early")
+            const start = self.out.Len()
+            const wrong = self.any(data, at, kind, size)
+            if wrong != "" return .Err(wrong)
+            if size > most || self.out.Len() - start > most {
+                return .Err("a block is too large")
+            }
+            at += packed
+        }
+        .Ok(at)
+    }
+
+    // Adds a block of any kind.
+    fn any(&self, data octets.Octets, at usize, kind u64, size usize) String {
+        if kind == 2 return self.block(data, at, at + size)
+        if kind == 3 return "the kind of a block is not known"
+        if !self.room(size) return tooLarge()
+        if kind == 0 {
+            self.out.AddPart(data, at, at + size)
+        } else {
+            self.out.Resize(self.out.Len() + size, data.At(at))
+        }
+        ""
+    }
+}

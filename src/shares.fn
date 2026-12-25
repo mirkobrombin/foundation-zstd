@@ -1,0 +1,193 @@
+package zstd
+
+import octets
+import vec
+
+// Shares the states of a table out by how often each symbol was seen.
+fn shareOut(counts vec.Words, log u64) shares {
+    const size = power(log)
+    var total u64 = 0
+    var at usize = 0
+    while at < counts.Len() {
+        total += counts.At(at)
+        at += 1
+    }
+    var all = vec.NewWords()
+    var used u64 = 0
+    at = 0
+    while at < counts.Len() {
+        const seen = counts.At(at)
+        var states = seen * size / total
+        if states == 0 && seen > 0 {
+            states = 1
+        }
+        used += states
+        all.Push(states)
+        at += 1
+    }
+    while used < size {
+        const best = neediest(counts, all, true)
+        all.Set(best, all.At(best) + 1)
+        used += 1
+    }
+    while used > size {
+        const best = neediest(counts, all, false)
+        all.Set(best, all.At(best) - 1)
+        used -= 1
+    }
+    at = 0
+    while at < all.Len() {
+        all.Set(at, all.At(at) + 1)
+        at += 1
+    }
+    shares { all = all log = log }
+}
+
+// Finds the symbol that needs one more state most, or one that can best do
+// without one.
+fn neediest(counts vec.Words, states vec.Words, isMore bool) usize {
+    var best usize = 0
+    var worth u64 = 0
+    var hasOne = false
+    var at usize = 0
+    while at < counts.Len() {
+        const held = states.At(at)
+        const can = held > 0 && (isMore || held > 1)
+        if can {
+            const now = counts.At(at) * 1024 / held
+            const isBetter = now > worth == isMore && now != worth
+            if !hasOne || isBetter {
+                best = at
+                worth = now
+                hasOne = true
+            }
+        }
+        at += 1
+    }
+    best
+}
+
+// Returns the logarithm to the base of two in parts of 256, a bit too low
+// between powers of two.
+fn logarithm(value u64) u64 {
+    const high = highBit(value)
+    const rest = value - power(high)
+    high * 256 + ((rest * 256) >> high)
+}
+
+// Returns how many bits some symbols take with a table, or nothing when it
+// does not have them all.
+fn costOf(shares shares, counts vec.Words) Option<u64> {
+    var out u64 = 0
+    var at usize = 0
+    while at < counts.Len() {
+        const seen = counts.At(at)
+        if seen > 0 {
+            const states = shares.count(at)
+            if states == 0 return .None
+            out += seen * (shares.log * 256 - logarithm(states))
+        }
+        at += 1
+    }
+    .Some((out >> 8) + 1)
+}
+
+// Writes shares the way `readShares` reads them.
+fn writeShares(shares shares, &out octets.Octets) void {
+    var bits = newBitWriter()
+    bits.put(shares.log - 5, 4)
+    var left = power(shares.log)
+    var at usize = 0
+    while left > 0 {
+        const value = shares.all.At(at)
+        at += 1
+        const count = highBit(left + 1) + 1
+        const low = power(count - 1) - 1
+        const small = low * 2 + 1 - (left + 1)
+        if value < small {
+            bits.put(value, count - 1)
+        } else {
+            const more = value > low
+            const none u64 = 0
+            bits.put(value + (small if more else none), count)
+        }
+        if value == 0 {
+            left -= 1
+        } else {
+            left -= value - 1
+        }
+        if value != 1 {
+            continue
+        }
+        var zeros u64 = 0
+        while at < shares.all.Len() && shares.all.At(at) == 1 {
+            zeros += 1
+            at += 1
+        }
+        while zeros >= 3 {
+            bits.put(3, 2)
+            zeros -= 3
+        }
+        bits.put(zeros, 2)
+    }
+    bits.close()
+    out.Add(bits.out)
+}
+
+// Turns symbols into states, from the last symbol to the first.
+struct encoder {
+    shares shares
+    // Holds the states of each symbol in a row, and where each row starts.
+    states vec.Words
+    starts vec.Words
+}
+
+fn newEncoder(shares shares) encoder {
+    const spots = spread(shares)
+    var starts = vec.NewWords()
+    var next = vec.NewWords()
+    var sum u64 = 0
+    var symbol usize = 0
+    while symbol < shares.all.Len() {
+        starts.Push(sum)
+        next.Push(sum)
+        sum += shares.count(symbol)
+        symbol += 1
+    }
+    var states = vec.NewWords()
+    states.Resize(spots.Len(), 0)
+    var at usize = 0
+    while at < spots.Len() {
+        const one = usize.From(spots.At(at))
+        states.Set(usize.From(next.At(one)), u64.From(at))
+        next.Set(one, next.At(one) + 1)
+        at += 1
+    }
+    encoder { shares = shares.copy() states = states starts = starts }
+}
+
+methods encoder {
+    // Returns a state for the last symbol, which takes no bits.
+    fn first(self, symbol u64) u64 {
+        self.states.At(usize.From(self.starts.At(usize.From(symbol))))
+    }
+
+    // Writes the bits that lead to a state, and returns the state of the
+    // symbol before it.
+    fn before(self, state u64, symbol u64, &bits bitWriter) u64 {
+        const log = self.shares.log
+        if log == 0 return 0
+        const count = self.shares.count(usize.From(symbol))
+        const value = power(log) + state
+        var size = log
+        if count > 1 {
+            size = log - highBit(count - 1)
+        }
+        if value < (count << size) {
+            size -= 1
+        }
+        bits.put(value, size)
+        const place = self.starts.At(usize.From(symbol)) + (value >> size)
+        self.states.At(usize.From(place - count))
+    }
+}
