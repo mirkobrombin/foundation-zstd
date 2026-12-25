@@ -1,13 +1,21 @@
 format foundation.lock/v1
-root zstd 0.1.0
+root zstd 0.1.1
 target linux
-package bitops 0.1.0 sha256:97c06e6926a584462fc3b9ed02890eb47e10564dcf6a71eef8b857583528c4ce registry foundation
+package bitops 0.1.1 sha256:ac8df0da32b10a3344ddc392381ed1d6fea653eee597c8fd2130002ea93a1bf8 registry foundation
+package huffman 0.1.1 sha256:0554e1364529abc0f59c6c977641c2600ba401791d01496e716098bd1f5e6e40 registry foundation
+package lz77 0.1.0 sha256:0133c2214c61c9b5497bf52be19ca197bab709c279dcbd8fd7b55358db50d458 registry foundation
 package octets 0.1.2 sha256:6fbd7d2185dda3d364a6ca64c6ab3f44ce1077075bf66ac3a1ce788deb78768f registry foundation
 package vec 0.1.2 sha256:d3f87c28a62a2be4ccf9c9dbb637aad12b27d923450e8034c75cec920a8a9dc9 registry foundation
 package xxhash 0.1.0 sha256:e6b5a41e53ecbe764d1ff32e495257c9216dfe2952512e897ee808f0523492a0 registry foundation
+edge huffman vec
+edge lz77 bitops
+edge lz77 octets
+edge lz77 vec
 edge xxhash bitops
 edge xxhash octets
 edge zstd bitops
+edge zstd huffman
+edge zstd lz77
 edge zstd octets
 edge zstd vec
 edge zstd xxhash

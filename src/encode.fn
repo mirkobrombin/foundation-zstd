@@ -1,5 +1,6 @@
 package zstd
 
+import lz77
 import octets
 import vec
 import xxhash
@@ -118,7 +119,9 @@ fn oldCodes(counts vec.Words, held Option<weights>) Option<choice> {
 
 fn freshCodes(counts vec.Words, size usize) Option<choice> {
     if size < 32 return .None
-    const weights = weightsFor(counts)
+    const weights = weightsFor(counts) else {
+        return .None
+    }
     const head = writeWeights(weights) else {
         return .None
     }
@@ -333,11 +336,12 @@ fn putCount(count usize, &out octets.Octets) void {
 
 // Writes the repeats of a block.
 fn putSequences(
-    all sequences,
+    steps lz77.Steps,
+    values vec.Words,
     &memory memory,
     &out octets.Octets
 ) void {
-    const count = all.counts.Len()
+    const count = steps.Len()
     putCount(count, &out)
     if count == 0 {
         return
@@ -347,9 +351,9 @@ fn putSequences(
     var offsets = vec.NewWords()
     var at usize = 0
     while at < count {
-        literals.Push(literalCode(all.counts.At(at)))
-        matches.Push(matchCode(all.sizes.At(at)))
-        offsets.Push(highBit(all.values.At(at)))
+        literals.Push(literalCode(steps.Loose.At(at)))
+        matches.Push(matchCode(steps.Sizes.At(at)))
+        offsets.Push(highBit(values.At(at)))
         at += 1
     }
     const ofLiterals = chooseTable(
@@ -397,9 +401,9 @@ fn putSequences(
         }
         const shortRange = literalRange(short)
         const longRange = matchRange(long)
-        bits.put(all.counts.At(at) - shortRange.base, shortRange.bits)
-        bits.put(all.sizes.At(at) - longRange.base, longRange.bits)
-        bits.put(all.values.At(at) - power(far), far)
+        bits.put(steps.Loose.At(at) - shortRange.base, shortRange.bits)
+        bits.put(steps.Sizes.At(at) - longRange.base, longRange.bits)
+        bits.put(values.At(at) - power(far), far)
     }
     bits.put(match_, ofMatches.coder.shares.log)
     bits.put(offset, ofOffsets.coder.shares.log)
@@ -418,7 +422,7 @@ fn putBlock(
     from usize,
     end usize,
     isLast bool,
-    &find finder,
+    &parser lz77.Parser,
     &memory memory,
     &out octets.Octets
 ) void {
@@ -432,10 +436,11 @@ fn putBlock(
         return
     }
     var next = memory.copy()
-    const all = findAll(data, from, end, &find, &next)
+    const steps = parser.Parse(data, from, end)
+    const values = numbersOf(steps, &next)
     var body = octets.New()
-    putLoose(all.loose, &next, &body)
-    putSequences(all, &next, &body)
+    putLoose(looseBytes(data, from, steps), &next, &body)
+    putSequences(steps, values, &next, &body)
     if body.Len() >= end - from {
         // The reader forgets nothing over a plain block, and learns nothing.
         out.PushLittle(mark | (size << 3), 3)
@@ -502,9 +507,10 @@ fn CompressWith(
     var all = dictionary.content.Copy()
     all.Add(data)
     var memory = dictionary.memory.copy()
-    var find = newFinder(level, all.Len())
+    const last = usize.From(memory.first)
+    var parser = lz77.NewParser(effortOf(level), all.Len(), last)
     const start = dictionary.content.Len()
-    noteAll(all, 0, start, all.Len(), &find)
+    parser.Learn(all, 0, start, all.Len())
     var at = start
     var isLast = false
     while !isLast {
@@ -513,7 +519,7 @@ fn CompressWith(
             end = all.Len()
             isLast = true
         }
-        putBlock(all, at, end, isLast, &find, &memory, &out)
+        putBlock(all, at, end, isLast, &parser, &memory, &out)
         at = end
     }
     out.PushLittle(xxhash.Sum64(data, 0) & 0xFFFFFFFF, 4)

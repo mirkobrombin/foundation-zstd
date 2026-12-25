@@ -1,11 +1,13 @@
 format foundation.package/v1
 name zstd
-version 0.1.0
+version 0.1.1
 language 2
 fcs strict
 source src
 test_source tests
 dependency bitops ^0.1.0 registry foundation
+dependency huffman ^0.1.0 registry foundation
+dependency lz77 ^0.1.0 registry foundation
 dependency octets ^0.1.2 registry foundation
 dependency vec ^0.1.2 registry foundation
 dependency xxhash ^0.1.0 registry foundation
