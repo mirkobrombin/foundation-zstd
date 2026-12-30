@@ -365,10 +365,17 @@ methods unpacker {
         damaged
     }
 
+    // Adds the loose bytes from a place up to another.
+    fn addLoose(&self, from usize, end usize) void {
+        var out = replace self.out with octets.New()
+        out.AddPart(self.loose, from, end)
+        self.out = out
+    }
+
     // Adds the loose bytes from a place on.
     fn rest(&self, from usize) String {
         if !self.room(self.loose.Len() - from) return tooLarge()
-        self.out.AddPart(self.loose, from, self.loose.Len())
+        self.addLoose(from, self.loose.Len())
         ""
     }
 
@@ -451,7 +458,7 @@ methods unpacker {
     ) String {
         if count > self.loose.Len() - used return "damaged"
         if !self.room(count) || !self.room(count + size) return tooLarge()
-        self.out.AddPart(self.loose, used, used + count)
+        self.addLoose(used, used + count)
         const distance = usize.From(self.memory.distance(value, count > 0))
         const isFar = distance > self.out.Len() - self.base
         if distance == 0 || isFar return "damaged"
